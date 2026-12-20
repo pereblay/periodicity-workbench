@@ -19,10 +19,9 @@ STATIC = ROOT / "static"
 __version__ = "1.8.0"
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".matplotlib"))
 
-import matplotlib
+import importlib
+import threading
 
-matplotlib.use(os.environ.get("MPLBACKEND", "Agg"))
-import matplotlib.pyplot as plt
 import numpy as np
 import astropy.units as u
 from astropy.coordinates import EarthLocation, SkyCoord
@@ -30,9 +29,47 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.timeseries import LombScargle
 from astropy.utils import iers
-from scipy.optimize import least_squares, minimize_scalar
-from scipy.signal import find_peaks
-from scipy.stats import chi2 as chi2_distribution
+
+
+class _LazyModule:
+    """Importa el módulo (o atributo) pesado en el primer uso."""
+
+    def __init__(self, module: str, attr: str | None = None) -> None:
+        self._module = module
+        self._attr = attr
+
+    def _resolve(self):
+        if self._module == "matplotlib.pyplot":
+            importlib.import_module("matplotlib").use(os.environ.get("MPLBACKEND", "Agg"))
+        target = importlib.import_module(self._module)
+        if self._attr:
+            target = getattr(target, self._attr)
+        return target
+
+    def __getattr__(self, name: str):
+        return getattr(self._resolve(), name)
+
+    def __call__(self, *args, **kwargs):
+        return self._resolve()(*args, **kwargs)
+
+
+plt = _LazyModule("matplotlib.pyplot")
+least_squares = _LazyModule("scipy.optimize", "least_squares")
+minimize_scalar = _LazyModule("scipy.optimize", "minimize_scalar")
+find_peaks = _LazyModule("scipy.signal", "find_peaks")
+chi2_distribution = _LazyModule("scipy.stats", "chi2")
+
+
+def _warm_heavy_imports() -> None:
+    try:
+        plt._resolve()
+        for name in ("scipy.optimize", "scipy.signal", "scipy.stats"):
+            importlib.import_module(name)
+    except ImportError:
+        return
+
+
+threading.Thread(target=_warm_heavy_imports, name="warm-imports", daemon=True).start()
 
 from bhl import (
     bhl_accretion_state,
@@ -945,6 +982,7 @@ def add_bootstrap_errors(
     local_width: float,
     n_local_frequency: int,
     seed: int,
+    progress_callback=None,
 ) -> None:
     if n_bootstrap <= 1:
         return
@@ -970,7 +1008,10 @@ def add_bootstrap_errors(
     model = design @ np.linalg.lstsq(weighted_design, y / dy, rcond=None)[0]
     residuals = y - model
     bootstrap_frequencies = np.empty((n_bootstrap, len(active_peaks)), dtype=float)
+    report_every = max(1, n_bootstrap // 100)
     for iteration in range(n_bootstrap):
+        if progress_callback is not None and iteration % report_every == 0:
+            progress_callback(iteration / n_bootstrap, "bootstrap")
         boot_y = model + residuals[rng.integers(0, n, n)]
         boot_ls = LombScargle(t, boot_y, dy, center_data=True, fit_mean=True)
         for peak_index, local_frequency in enumerate(local_grids):
@@ -3654,7 +3695,12 @@ def empty_analysis_result(
     }
 
 
-def run_analysis(fields: dict[str, str], file_bytes: bytes, filename: str = "uploaded.dat") -> dict:
+def run_analysis(fields: dict[str, str], file_bytes: bytes, filename: str = "uploaded.dat", progress_callback=None) -> dict:
+    def report(percent: int, stage: str) -> None:
+        if progress_callback is not None:
+            progress_callback(percent, stage)
+
+    report(5, "Reading data")
     time_col = int(fields.get("time_col", "1")) - 1
     flux_col = int(fields.get("flux_col", "2")) - 1
     error_col_raw = fields.get("error_col", "3").strip().lower()
@@ -3715,7 +3761,9 @@ def run_analysis(fields: dict[str, str], file_bytes: bytes, filename: str = "upl
         t0 = float(t[0])
 
     freq = frequency_grid(t, fmin, fmax, samples_per_peak)
+    report(15, "Lomb-Scargle periodogram")
     power, ls, peaks = find_lomb_scargle_peaks(t, y_analysis, dy, freq, max_peaks, min_considered_period=min_considered_period)
+    report(35, "Sampling window and peaks")
     win = spectral_window(t, freq)
     window_peaks = sampling_window_peaks(freq, win, window_artifact_power, 0.0)
     classify_peaks(
@@ -3751,7 +3799,11 @@ def run_analysis(fields: dict[str, str], file_bytes: bytes, filename: str = "upl
     )
     apply_manual_exclusions(peaks, excluded_periods, exclusion_tolerance)
     peaks.sort(key=lambda peak: peak.power, reverse=True)
-    add_bootstrap_errors(t, y_analysis, dy, peaks, n_bootstrap, bootstrap_width, 1200, seed=12345)
+    add_bootstrap_errors(
+        t, y_analysis, dy, peaks, n_bootstrap, bootstrap_width, 1200, seed=12345,
+        progress_callback=lambda fraction, stage: report(40 + int(50 * fraction), "Bootstrap uncertainties"),
+    )
+    report(92, "Fits and diagnostics")
 
     candidate_peaks = usable_candidate_peaks(peaks)
     primary_for_harmonics = candidate_peaks[0] if candidate_peaks else primary

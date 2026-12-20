@@ -3,3 +3,7 @@ __pycache__/
 .matplotlib/
 .streamlit/secrets.toml
 .DS_Store
+env/
+venv/
+.env/
+.venv/
